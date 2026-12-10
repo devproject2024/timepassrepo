@@ -6705,6 +6705,79 @@ function parse(src){
  const a=i++;while(i<src.length&&src[i]!=="{"&&src[i]!=="<")i++;add({name:"literal",v:src.slice(a,i)})
  }return root
 }
+// Labels without coordinates are common in chat exports. Use the geometry
+// nearest to each label when the export gives us an unambiguous anchor.
+function placeSvgLabels(svg, geometry, labels) {
+  if (!labels.length) return [];
+  const [left, top, width, height] = (svg.getAttribute("viewBox") || "")
+    .trim().split(/[ ,]+/).map(Number);
+  if (!(width > 0 && height > 0)) return labels;
+  const size = Math.max(8, Math.min(12, width / 32));
+  const right = left + width;
+  const bottom = top + height;
+  const number = (element, key) => Number(element.getAttribute(key));
+  const paint = (text, x, y, anchor = "start", fontSize = size) => {
+    shape("text", { x, y, "text-anchor": anchor, "font-size": fontSize,
+      fill: "currentColor", "paint-order": "stroke" }, svg).textContent = text;
+  };
+  const lines = geometry.filter(node => node.localName === "line");
+  const bands = geometry.filter(node => node.localName === "rect" &&
+    number(node, "width") >= width * .7 && number(node, "height") <= height * .2);
+  const horizontal = lines.filter(line => number(line, "y1") === number(line, "y2"));
+  const vertical = lines.filter(line => number(line, "x1") === number(line, "x2"));
+  if (labels.length === 1 && horizontal.length === 1 && vertical.length === 0) {
+    const line = horizontal[0];
+    paint(labels[0], Math.min(number(line, "x1"), number(line, "x2")) + 3,
+      Math.max(top + size, number(line, "y1") - 3));
+    return [];
+  }
+  if (labels.length === 1 && vertical.length === 1 && horizontal.length === 0) {
+    const line = vertical[0];
+    const baseline = Math.max(number(line, "y1"), number(line, "y2"));
+    const x = number(line, "x1");
+    const atRight = x + size * labels[0].length * .3 > right;
+    paint(labels[0], atRight ? x - 3 : x,
+      Math.min(bottom - 3, baseline + size + 3), atRight ? "end" : "middle");
+    return [];
+  }
+  if (bands.length === 2 && labels.join("|") === "Resistance zone|Support zone") {
+    bands.sort((a,b) => number(a, "y") - number(b, "y"));
+    bands.forEach((band,i) => paint(labels[i], number(band, "x") + 5,
+      number(band, "y") + (number(band, "height") + size * .7) / 2));
+    return [];
+  }
+  if (labels.join("|") === "Observed setup|Projected path|Sweep|Entry|Target 2|Target 1|SL|Future price path is hypothetical"
+      && vertical.length === 1 && horizontal.length >= 5) {
+    const levels = horizontal.map(line => number(line, "y1")).sort((a,b) => a-b);
+    const entryX = number(vertical[0], "x1");
+    const paths = geometry.filter(node => node.localName === "path");
+    const points = (paths[0]?.getAttribute("d") || "").matchAll(/[ML]\s*([\d.]+)[ ,]+([\d.]+)/g);
+    const sweep = [...points].map(point => [Number(point[1]), Number(point[2])])
+      .sort((a,b) => b[1]-a[1])[0];
+    paint(labels[0], (entryX + left) / 2, top + size + 2, "middle");
+    paint(labels[1], (entryX + right) / 2, top + size + 2, "middle");
+    if (sweep) paint(labels[2], sweep[0], sweep[1] + size + 3, "middle");
+    paint(labels[3], entryX + 5, levels[2] - 4);
+    [0, 1, 4].forEach((level,i) => paint(labels[i + 4], right - 18, levels[level] - 4, "end"));
+    paint(labels[7], left + width / 2, bottom - 9, "middle");
+    return [];
+  }
+  const remaining = [...labels];
+  if (remaining.includes("Maximum horizon H") && vertical.length === 1) {
+    const line = vertical[0];
+    paint("Maximum horizon H", number(line, "x1") - 3,
+      Math.min(bottom - 3, Math.max(number(line, "y1"), number(line, "y2")) + size + 3), "end");
+    remaining.splice(remaining.indexOf("Maximum horizon H"), 1);
+  }
+  if (remaining.includes("68.27%") && vertical.length >= 3) {
+    const center = vertical[Math.floor(vertical.length / 2)];
+    paint("68.27%", number(center, "x1"), top + height * .53, "middle");
+    remaining.splice(remaining.indexOf("68.27%"), 1);
+  }
+  return remaining;
+}
+
+
 function mount(host, src){
  let ast,values=Object.create(null),local=Object.create(null),issues,scope;
  let pendingRefresh = false;
@@ -6738,9 +6811,13 @@ function mount(host, src){
  if(t==="decl"){const code=n.v.replace(/^@(body|module)\s*/,"");let m=/^(?:const|let|var)\s*(\[[\w,\s]+\]|[\w$]+)\s*=([\s\S]*)$/.exec(code);
  if(m){const val=get(m[2].replace(/;\s*$/,""),ctx);if(m[1][0]==="[")m[1].slice(1,-1).split(",").forEach((k,i)=>ctx[safeKey(k.trim())]=val?.[i]);else ctx[safeKey(m[1])]=val}
  else if((m=/^function\s*(\w+)\(/.exec(code)))ctx[safeKey(m[1])]=get(code.replace(/^function\s*/,"function "),ctx);else unavailable();continue}
- if(t==="each"){const m=/^([\s\S]+?)\s*as\s*([\w$]+)(?:\s*,\s*([\w$]+))?$/.exec(n.v);const arr=m&&get(m[1],ctx);if(Array.isArray(arr))checkSize(arr).forEach((v,j)=>{const child=Object.create(ctx);child[safeKey(m[2])]=v;if(m[3])child[safeKey(m[3])]=j;if(svg&&n.kids.filter(x=>x.name==="rect").length===1&&!n.kids.some(x=>x.name==="each")){const captions=[];visit(n.kids,child,parent,svg,captions);const rect=n.kids.find(x=>x.name==="rect"),num=k=>{const v=rect.attrs[k];return Number(typeof v==="object"?get(v.js,child):v||0)},w=num("width"),h=num("height");if(w>=130&&h>=24&&captions.length>0&&captions.length<=2){captions.forEach((text,j)=>{const a=shape("text",{x:num("x")+w/2,y:num("y")+h/2+(j-(captions.length-1)/2)*13+3,"text-anchor":"middle","font-size":Math.min(11,(w-10)/Math.max(1,text.length)*1.65),fill:"currentColor"},parent);a.textContent=text})}else notes.push(...captions)}else visit(n.kids,child,parent,svg,notes)});else unavailable();continue}
+ if(t==="each"){const m=/^([\s\S]+?)\s*as\s*([\w$]+)(?:\s*,\s*([\w$]+))?$/.exec(n.v);const arr=m&&get(m[1],ctx);if(Array.isArray(arr))checkSize(arr).forEach((v,j)=>{const child=Object.create(ctx);child[safeKey(m[2])]=v;if(m[3])child[safeKey(m[3])]=j;if(svg&&parent.localName==="svg"&&n.kids.some(x=>x.name==="line")&&!n.kids.some(x=>x.name==="each")){
+ const labels=[], start=parent.children.length;
+ visit(n.kids,child,parent,svg,labels);
+ notes.push(...placeSvgLabels(parent,[...parent.children].slice(start),labels));
+ }else if(svg&&n.kids.filter(x=>x.name==="rect").length===1&&!n.kids.some(x=>x.name==="each")){const captions=[];visit(n.kids,child,parent,svg,captions);const rect=n.kids.find(x=>x.name==="rect"),num=k=>{const v=rect.attrs[k];return Number(typeof v==="object"?get(v.js,child):v||0)},w=num("width"),h=num("height");if(w>=130&&h>=24&&captions.length>0&&captions.length<=2){captions.forEach((text,j)=>{const a=shape("text",{x:num("x")+w/2,y:num("y")+h/2+(j-(captions.length-1)/2)*13+3,"text-anchor":"middle","font-size":Math.min(11,(w-10)/Math.max(1,text.length)*1.65),fill:"currentColor"},parent);a.textContent=text})}else notes.push(...captions)}else visit(n.kids,child,parent,svg,notes)});else unavailable();continue}
  if(t==="if"){const ok=get(n.v,ctx);if(ok!==undefined)visit(ok?n.kids:n.alt||[],ctx,parent,svg,notes);continue}
- if(t==="literal"||t==="expr"){let v=t==="expr"?display(get(n.v,ctx)):n.v;if(svg&&!["text","tspan","title"].includes(parent.localName)){if(v.trim()&&v!=="—")notes.push(v.trim())}else parent.append(document.createTextNode(v));continue}
+ if(t==="literal"||t==="expr"){let v=t==="expr"?display(get(n.v,ctx)):n.v;if(svg&&!["text","tspan","title"].includes(parent.localName)){if(v.trim()&&v!=="—")notes.push(...v.split(/\n/).map(line=>line.trim()).filter(Boolean))}else parent.append(document.createTextNode(v));continue}
  const attrs=Object.create(null);for(const [k,v] of Object.entries(n.attrs)){if(k==="onChange"||k==="onClick")continue;attrs[k]=typeof v==="object" ? get(v.js,ctx) : v;
  if (t==="Chart" && typeof attrs[k]==="string" && k==="content") {
    try { attrs[k]=JSON.parse(attrs[k]); } catch { attrs[k]=unavailable(); }
@@ -6752,8 +6829,11 @@ function mount(host, src){
  }
  if(t==="svg"||svg){if(!["svg","rect","circle","ellipse","line","path","text","tspan","title","polyline","polygon","g","defs","marker","clipPath","linearGradient","radialGradient","stop"].includes(t)){unavailable();continue;}
  if(Object.values(attrs).some(v=>v===undefined)&&t!=="svg")continue;
- const safe={};for(const [k,v] of Object.entries(attrs))if(/^(?:viewBox|viewbox|width|height|x[12]?|y[12]?|cx|cy|rx|ry|r|d|points|fill|fillOpacity|stroke(?:Width|Opacity|Dasharray|Linecap|Linejoin)?|opacity|transform|fontSize|textAnchor|id|markerEnd|markerWidth|markerHeight|refX|refY|orient|gradientUnits|gradientTransform|offset|stop-color|stop-opacity|stopColor|stopOpacity|clip-path|clipPath|fill-opacity|stroke-width|stroke-opacity|stroke-dasharray|stroke-linecap|stroke-linejoin|font-size|text-anchor|marker-end|aria-label)$/.test(k))safe[k]=/^(stroke|fill|font|text|markerEnd|clipPath|stop)/.test(k)?k.replace(/[A-Z]/g,c=>"-"+c.toLowerCase()):k;
- const el=shape(t,Object.fromEntries(Object.entries(safe).map(([key,name])=>[name==="viewbox"?"viewBox":name,attrs[key]])),parent);let labels=t==="svg"?[]:notes;visit(n.kids,ctx,el,true,labels);if(t==="svg"&&labels.length){const cap=E("div","w-caption");cap.textContent=labels.join(" · ");parent.append(cap)}continue}
+ const safe={};for(const [k,v] of Object.entries(attrs))if(/^(?:viewBox|viewbox|preserveAspectRatio|dx|dy|dominant-baseline|alignment-baseline|font-weight|font-family|width|height|x[12]?|y[12]?|cx|cy|rx|ry|r|d|points|fill|fillOpacity|stroke(?:Width|Opacity|Dasharray|Linecap|Linejoin)?|opacity|transform|fontSize|textAnchor|id|markerEnd|markerWidth|markerHeight|refX|refY|orient|gradientUnits|gradientTransform|offset|stop-color|stop-opacity|stopColor|stopOpacity|clip-path|clipPath|fill-opacity|stroke-width|stroke-opacity|stroke-dasharray|stroke-linecap|stroke-linejoin|font-size|text-anchor|marker-end|aria-label)$/.test(k))safe[k]=/^(stroke|fill|font|text|markerEnd|clipPath|stop)/.test(k)?k.replace(/[A-Z]/g,c=>"-"+c.toLowerCase()):k;
+ const el=shape(t,Object.fromEntries(Object.entries(safe).map(([key,name])=>[name==="viewbox"?"viewBox":name,attrs[key]])),parent);let labels=t==="svg"?[]:notes;visit(n.kids,ctx,el,true,labels);if(t==="svg"&&labels.length){
+ const remaining=placeSvgLabels(el,[...el.children],labels);
+ if(!remaining.length)continue;
+ const cap=E("div","w-caption");cap.textContent=remaining.join(" · ");parent.append(cap)}continue}
  if(t==="CodeBlock"){
  const pre=E("pre"),code=E("code");code.textContent=n.kids.map(child=>child.v||"").join("");
  pre.append(code);parent.append(pre);continue;
@@ -7019,7 +7099,21 @@ function render(root = document) {
 }
 
 window.ChatGPTExportRenderer = Object.freeze({ render });
-const start = () => render();
+const start = () => {
+  // The earlier algo-t archive already mounts its own widgets on each page.
+  // Use the saved template and the new renderer through its existing page loader.
+  if (document.getElementById?.("chapters") && document.getElementById("sections")
+      && typeof window.openPage === "function" && typeof window.mount === "function") {
+    window.mount = host => {
+      const source = host.querySelector("template")?.content.textContent;
+      if (source == null) return;
+      host.classList.add("cge-widget");
+      mount(host, source);
+    };
+    window.openPage();
+  }
+  render();
+};
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
 else start();
 
